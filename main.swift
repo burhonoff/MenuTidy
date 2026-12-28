@@ -12,7 +12,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Почему скрытие сейчас ослаблено.
     private enum Reveal: Equatable {
         case none
-        case app(String)   // открываем меню одного приложения
         case clock         // курсор у часов: иначе macOS не откроет Центр уведомлений
         case all           // «Показать все» из меню
     }
@@ -108,6 +107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let icon = app.icon?.copy() as? NSImage {
                 icon.size = NSSize(width: 18, height: 18)
                 item.image = icon
+                // Иначе macOS 27 прячет картинки в меню.
+                item.preferredImageVisibility = .visible
             }
         }
         menu.addItem(.separator())
@@ -130,37 +131,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let id = sender.representedObject as? String { openItem(id) }
     }
 
-    /// Возвращает в строку один значок, нажимает его и прячет, когда меню закроется.
+    /// Нажимает значок приложения, не возвращая его в строку меню: скрытый значок тоже принимает нажатие.
+    /// Без «Универсального доступа» или без значка открывает само приложение, как из Dock.
     private func openItem(_ id: String) {
-        guard hiddenApps[id] != nil,
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first else { return }
-        let pid = app.processIdentifier
-        setReveal(.app(id))
-        guard MenuBarItems.isTrusted else { return finishReveal(.app(id), after: 8) { false } }
-
-        // Окна, что были до нажатия (например, постоянная панель), открытым меню не считаем.
-        let before = overlayWindows(of: pid)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            guard self.reveal == .app(id) else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let pressed = MenuBarItems.press(pid)
-                // Не нажалось — оставляем значок подольше, чтобы его можно было нажать самому.
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        self.finishReveal(.app(id), after: pressed ? 1 : 8) {
-                            !self.overlayWindows(of: pid).subtracting(before).isEmpty
-                        }
-                    }
-                }
-            }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first else { return }
+        let pid = app.processIdentifier, url = app.bundleURL
+        // Даём закрыться собственному списку, иначе он закроет и открытое меню.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.2) {
+            if MenuBarItems.isTrusted, MenuBarItems.press(pid) { return }
+            guard let url else { return }
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
-    }
-
-    private func overlayWindows(of pid: pid_t) -> Set<Int> {
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        return Set(windows.filter {
-            ($0[kCGWindowOwnerPID as String] as? Int32) == pid && ($0[kCGWindowLayer as String] as? Int ?? 0) > 0
-        }.compactMap { $0[kCGWindowNumber as String] as? Int })
     }
 
     @objc private func showAll() {
@@ -195,9 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Система принимает список разрешённых, поэтому разрешаем всё запущенное, кроме скрытого.
     private func update() {
-        var hide = Set(hiddenApps.keys)
-        if case .app(let id) = reveal { hide.remove(id) }
-        if reveal == .all || reveal == .clock || hiddenApps.isEmpty { policy?.release(); return }
+        if reveal != .none || hiddenApps.isEmpty { policy?.release(); return }
 
         guard let policy else {
             return showAlert("Эта версия macOS не поддерживается",
@@ -208,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                              "macOS оставляет в строке меню только приложения из папки /Applications. Из другого места исчезла бы и сама стрелка.")
         }
         var allowed = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
-        allowed.subtract(hide)
+        allowed.subtract(hiddenApps.keys)
         allowed.insert(ownID)
         policy.apply(allowed: allowed) { message in
             policy.release()
